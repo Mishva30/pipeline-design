@@ -1,0 +1,155 @@
+# CI/CD pipeline for the online booking platform
+# Stack: React + TS (frontend/), Node.js + TS (backend/), PostgreSQL, npm workspaces, Jest, ESLint, Prettier, Docker
+# Location in repo: .github/workflows/ci-cd.yml
+
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]        # every PR into main is checked (covers feature/* and fix/* branches)
+  push:
+    branches: [main]        # a merge into main is checked again, then deployed
+  workflow_dispatch:        # allows a manual run from the Actions tab
+
+# If several commits are pushed quickly to the same PR, cancel the older, now useless runs.
+# On main we never cancel: every merged commit must finish (a deploy must not be cut in half).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Least privilege: jobs can only read the repo unless they ask for more.
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  # ---------- Stage 1: quality checks and tests run IN PARALLEL ----------
+
+  lint:
+    name: Lint, format & type-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm                      # caches ~/.npm, key = hash of package-lock.json
+      - run: npm ci
+      - run: npm run lint                 # ESLint (frontend + backend)
+      - run: npm run format:check         # Prettier --check
+      - run: npm run typecheck            # tsc --noEmit
+
+  test-backend:
+    name: Backend tests (Jest + PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:                           # throwaway database, only for this job
+        image: postgres:16
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: booking_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://test:test@localhost:5432/booking_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run test -w backend -- --ci --coverage
+      - name: Upload coverage (also when tests fail, to help debugging)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-backend
+          path: backend/coverage
+          retention-days: 7
+
+  test-frontend:
+    name: Frontend tests (Jest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run test -w frontend -- --ci --coverage
+      - name: Upload coverage (also when tests fail)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-frontend
+          path: frontend/coverage
+          retention-days: 7
+
+  # ---------- Stage 2: build only if ALL checks passed ----------
+
+  build:
+    name: Build app & Docker image
+    runs-on: ubuntu-latest
+    needs: [lint, test-backend, test-frontend]   # waits for the 3 parallel jobs; skipped if any fails
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build                # frontend/dist + backend/dist
+      - name: Build Docker image (tagged with the commit SHA)
+        run: docker build -t booking-platform:${{ github.sha }} .
+      - name: Save image for the deploy job
+        run: docker save booking-platform:${{ github.sha }} -o image.tar
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ github.sha }}
+          path: image.tar
+          retention-days: 7
+
+  # ---------- Stage 3: deploy only merged code on main, with approval ----------
+
+  deploy-production:
+    name: Deploy to production (simulated)
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'   # never deploy from a PR
+    timeout-minutes: 15
+    environment:
+      name: production                    # protected environment: required reviewers set in repo Settings
+      url: https://booking.example.com
+    concurrency:
+      group: deploy-production            # only one deployment at a time, never cancelled midway
+      cancel-in-progress: false
+    steps:
+      - name: Download the exact image that was tested and built
+        uses: actions/download-artifact@v4
+        with:
+          name: build-${{ github.sha }}
+      - run: docker load -i image.tar
+      - name: Deploy (simulated)
+        env:
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}   # environment secret, never printed in logs
+        run: |
+          echo "Pushing booking-platform:${{ github.sha }} to the registry..."
+          echo "Running database migrations..."
+          echo "Rolling out new version to production..."
+      - name: Smoke test (simulated)
+        run: echo "GET https://booking.example.com/health -> 200 OK"
